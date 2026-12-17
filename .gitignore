@@ -1,0 +1,25 @@
+# 依赖与构建产物
+node_modules/
+.next/
+.next.bak-*/
+out/
+build/
+*.tsbuildinfo
+next-env.d.ts
+
+# 本地数据库与环境变量（含密钥，禁止提交）
+prisma/dev.db
+prisma/dev.db-journal
+*.db
+.env
+.env.*
+!.env.example
+
+# 系统与编辑器
+.DS_Store
+*.swp
+.idea/
+.vscode/
+
+# 临时脚本产物
+.broker-test/

@@ -1,0 +1,301 @@
+// 《大厂风云》Prisma Schema
+// 开发期使用 SQLite；字段类型均为 SQLite 兼容（不用 enum），可平滑迁移到 PostgreSQL：
+// 迁移时将 String 类型的 sector/type 改为 PG enum，Float 改为 Decimal(18,4) 即可。
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "sqlite"
+  url      = env("DATABASE_URL")
+}
+
+model Player {
+  id           String   @id @default(cuid())
+  nickname     String   @unique
+  passwordHash String
+  cash         Float    @default(100000)
+  debt         Float    @default(0) // 贷款未还本金
+  accruedInterest Float @default(0) // 累计未还利息
+  createdAt    DateTime @default(now())
+
+  holdings     Holding[]
+  transactions Transaction[]
+  loans        Loan[]
+  snapshots    WeeklySnapshot[]
+  sessions     Session[]
+  runs         PlayerRun[]
+}
+
+model Holding {
+  id        String @id @default(cuid())
+  playerId  String
+  companyId String
+  shares    Float  @default(0)
+  // 平均成本价：用于档案页「持仓盈亏」。开局/复活重置为当时市价，自买按加权平均更新。
+  avgCost   Float  @default(0)
+  // v5 #7 控股：该 Holding 是否为玩家「控股公司」的控股权。控股权由 materializeRun 注入 51%，
+  // 跌破 51%（主动减持）后停分红 + 触发负面舆情/负面曝光。仅供控股判定与展示，非普通正股可交易逻辑。
+  controlling Boolean @default(false)
+
+  player   Player  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  company  Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@unique([playerId, companyId])
+}
+
+model Company {
+  id               String  @id // slug，如 "tencent"
+  name             String
+  listed           Boolean
+  sector           String // PLATFORM / HARDWARE / CONTENT / GAMING
+  basePrice        Float
+  currentPrice     Float
+  priceHistoryJson String  @default("[]") // [{t: tickIndex, p: price}]，保留最近 240 个点
+  // v5 #7 控股：总股本（控股% 的分母）。角色开局注入 51%×totalShares 的控股权；普通可交易正股不依赖此字段。
+  totalShares Float @default(0)
+  // v5 #7 控股：该上市公司的控股 CEO 角色 id（leizong/xiaoma/malaoshi/qiangzi/yiming/jiaolaoban/laoluo），无则 null。
+  controllerCeoId String?
+
+  holdings     Holding[]
+  transactions Transaction[]
+  impacts      EventImpact[]
+}
+
+model NewsItem {
+  id          String   @id @default(cuid())
+  title       String
+  source      String
+  url         String   @unique
+  publishedAt DateTime
+  eventTypeId String? // 分类成功后回填
+  processed   Boolean  @default(false)
+
+  events Event[]
+}
+
+model Event {
+  id          String   @id @default(cuid())
+  newsItemId  String
+  eventTypeId String
+  createdAt   DateTime @default(now())
+  tickIndex   Int // 事件诞生的 tick
+
+  newsItem NewsItem       @relation(fields: [newsItemId], references: [id], onDelete: Cascade)
+  impacts  EventImpact[]
+}
+
+model EventImpact {
+  id          String @id @default(cuid())
+  eventId     String
+  companyId   String
+  direction   Int // 1 利好 / -1 利空
+  magnitude   Float // 总影响幅度（正数）
+  tickReleased Int   @default(0) // 已释放的 tick 数（0..2），>=3 失效
+  // impactPerTick = magnitude * EVENT_DECAY[tickReleased]
+
+  event   Event   @relation(fields: [eventId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([companyId])
+}
+
+model Loan {
+  id              String   @id @default(cuid())
+  playerId        String
+  principal       Float
+  accruedInterest Float    @default(0)
+  dailyRate       Float
+  createdAt       DateTime @default(now())
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+}
+
+model Transaction {
+  id        String   @id @default(cuid())
+  playerId  String
+  companyId String
+  type      String // BUY / SELL
+  shares    Float
+  price     Float
+  fee       Float    @default(0)
+  forced    Boolean  @default(false) // 是否强制平仓产生
+  tickIndex Int // 所属 tick，金额延迟 1 tick 可见用
+  createdAt DateTime @default(now())
+
+  player  Player  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+
+  @@index([createdAt])
+}
+
+model WeeklySnapshot {
+  id            String @id @default(cuid())
+  weekKey       String // ISO 周，如 "2026-W36"
+  playerId      String
+  startNetWorth Float // 周初净资产快照
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+
+  @@unique([weekKey, playerId])
+}
+
+model Session {
+  id        String   @id @default(cuid())
+  playerId  String
+  expiresAt DateTime
+
+  player Player @relation(fields: [playerId], references: [id], onDelete: Cascade)
+}
+
+model GameMeta {
+  key   String @id
+  value String
+}
+
+// ============================================================
+// v2《破产俱乐部》增量模型（纯新增，不改 v1 模型）
+// SQLite 兼容：不用 enum，状态用 String；关联表为 API 便利
+// ============================================================
+
+// 周赛季：一周 = 一个赛季，周一 00:00 由 cron 创建
+model WeeklySeason {
+  id        String    @id @default(cuid())
+  weekKey   String    @unique // ISO 周，如 "2026-W36"
+  startedAt DateTime  @default(now())
+  endedAt   DateTime?
+  status    String    @default("ACTIVE") // ACTIVE / ENDED
+
+  runs PlayerRun[]
+}
+
+// CEO 档案（seed 数据）：化名 + 资产包结构 + 技能
+model CeoProfile {
+  id            String @id // slug，如 "leizong"
+  codename      String @unique
+  assetPackJson String // CeoAssetPack JSON（现金/正股/锁定股权/地产）
+  skillId       String // COURAGE_BOX / REROLL_CARD / NOBLE_HIRE / HYPE_DISCOUNT / CARD_PREVIEW / OFFSHORE / FACE_DOUBLE / JINX
+  blurb         String // 一句话介绍（梗化，禁止真实履历）
+
+  runs PlayerRun[]
+}
+
+// 玩家本赛季的 run（一次破产挑战）。
+// 正股持仓复用 v1 Holding（playerId 关联）；妖股持仓在 Holding 里以妖股 companyId 计。
+// stocksJson 存无法走正股表的部分：[{ name, amount, locked }]（如一鸣的锁定股权）。
+// estatesJson: [{ tier, name, value, weeklyRentRate, decorated }]
+// netWorthHistoryJson: [{ t: tickIndex, v: netWorth }]，死亡回放曲线数据源。
+model PlayerRun {
+  id                  String    @id @default(cuid())
+  seasonId            String
+  playerId            String
+  ceoId               String
+  cash                Float
+  stocksJson          String    @default("[]")
+  estatesJson         String    @default("[]")
+  debt                Float     @default(0)
+  accruedInterest     Float     @default(0)
+  faceScore           Float     @default(0) // 排面值
+  revivesUsed         Int       @default(0)
+  startNetWorth       Float     @default(0) // 赛季/run 初净资产，亏幅榜用
+  startedAt           DateTime  @default(now()) // 复活时会重置（保证破产速度榜公平）
+  bankruptedAt        DateTime?
+  causeTagSummaryJson String    @default("{}") // { MEME_STOCK: 1.2e8, ... } 败因聚合
+  netWorthHistoryJson String    @default("[]")
+  blindBoxJson        String    @default("[]") // 待结算盲盒 [{amount, placedTick, project, courage}]
+  splurgeJson         String    @default("[]") // 奢靡消费冷却槽 [{itemId, usedAt}]
+  rerollsUsed         Int       @default(0) // 马老师重抽：本周已用次数
+  lastActionTick      Int       @default(0) // 玩家最后一次操作的 tick（躺平惩罚用）
+  roundIndex          Int       @default(0) // 玩家回合制：自己的「第几轮/第几天」，点「下一轮」递增
+  status              String    @default("ACTIVE") // ACTIVE 进行中 / BANKRUPT 破产(可复活) / FINISHED 已收官(旧版主动结算,已下线) / IDLE 复活归档
+  monopolyJson        String    @default("{}") // 大富翁地产：{ pos: 棋子所在格子, rolls: 总掷骰次数, activeRound: 本轮号, activeRolls: 本轮主动掷骰次数 }，买到的地皮并入 estatesJson
+  tradedRoundsJson    String    @default("{}") // 每股最近交易轮次 { [companyId]: roundIndex }（同一轮内每股只能买/卖一次）
+  splurgeQuotaJson    String    @default("{}") // 奢靡消费额度：{ available: 本轮剩余额度, roundIndex: 额度所属轮次 }（未用完结转，最多累计 5 轮）
+  frozenCash          Float     @default(0) // 借款冻结中金额：借款不直接进现金，下一轮推轮时解冻到账
+  lastBorrowRound     Int       @default(-1) // 最近一次借款的轮次（每轮限借一次）
+  totalRepaid         Float     @default(0) // 累计已还款额（信用加分：每还 1 元授信 +0.5 元）
+  roundNewsJson       String    @default("[]") // 本轮新闻：[{title, source, tone}]，每轮刷新，用于风口概率联动与玩家判断
+  bankruptPendingTick Int       @default(-1) // 「待破产判定」起始 tick：≥0 表示已资不抵债、等本轮结算完再定生死（先结算后判定）
+  // v4 目标反转：烧钱榜口径
+  burnTotal           Float     @default(0) // 累计烧钱：赛季内本 run 所有「消费性/沉没性」支出累计（奢靡/舆论/拍卖佣金等）。破产时清零（榜单以 boardSnapshotJson 定格为准，见 v6-E）
+  finalizedAt         DateTime? // 收官（旧版主动结算，v6-E 已下线）时间；仅历史 FINISHED 数据非空
+  // v6-E 终局定格快照：run 每健康走完一轮刷新一次；破产/归档(IDLE)入榜时按此「破产前一轮」数据定格
+  // 存 { roundIndex, netWorth, cash, debt, accruedInterest, assets, burnTotal, faceScore }
+  boardSnapshotJson   String    @default("")
+  // v4 · 自营公司（方向 2）：运行时状态存 JSON（公司名/业务线/估值/最近舆情）
+  companyJson         String    @default("{}")
+  // v4 · 操控舆论（方向 4）：玩家主动付费炒作的进行中状态
+  spinDoctorJson      String    @default("{}")
+  // v4 · 方向5 主动技能冷却：{ lastCastRound: number } 玩家每发动一次主动技记下轮次，冷却 = cooldown 轮后才可再发
+  activeSkillJson     String    @default("{}")
+  // v5 #6 · 曝光度正/负子项（独立负担维度，服务 #7跌破控股 / #8质询处罚，不混入 faceScore 正向烧钱玩法）
+  // 存 { pos: 正面曝光存量, neg: 负面曝光负担(累计,越高越易触发负面事件/被罚), lastNegEventRound: 最近一次负面事件轮次 }
+  exposureJson        String    @default("{}")
+  // v5 #8 · 董事会质询：奢靡消费触发后，扣款/结算挂起的「待答质询」状态（题目+已锁商品，答完才结算）
+  // 存 { itemId, itemName, price, faceGain, questions:[{q,a,b,c,correct}], roundIndex }，答题后清空
+  splurgeInquiryJson  String    @default("{}")
+  // v5 #8 · 质询处罚的持续效果（跨轮生效）：{ stopDividendUntilRound: 停分红截止轮次(-1=未停) }
+  inquiryPenaltyJson  String    @default("{}")
+
+  season WeeklySeason @relation(fields: [seasonId], references: [id], onDelete: Cascade)
+  player Player       @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  ceo    CeoProfile   @relation(fields: [ceoId], references: [id])
+
+  cards  LuckyCard[]
+  drains DrainAction[]
+  replay DeathReplay?
+
+  @@index([seasonId, status])
+  @@index([playerId])
+}
+
+// 事件卡（桌游层）：DOOM 厄运 / LUCK 好运
+model LuckyCard {
+  id                  String    @id @default(cuid())
+  runId               String
+  type                String // DOOM / LUCK
+  templateId          String
+  revealedAt          DateTime? // 已翻开但未结算（抽后发动技能的决策窗口）
+  resolvedAt          DateTime? // 结算时间；未结算 = 手牌
+  effectJson          String    @default("{}")
+  offshoreFrozenUntil DateTime? // 贾老板 OFFSHORE：冻结截止时间；期间不结算
+  rerolled            Boolean   @default(false) // 是否已被马老师重抽过
+  issuedTick          Int       @default(0) // 发放 tick（延迟结算：issuedTick + CARDS_SETTLE_TICKS 后才结算）
+  issuedRound         Int       @default(0) // 每日3选1：本卡属于哪个玩家轮次(roundIndex)的「当日3张」之一
+  voided              Boolean   @default(false) // 3选1中未被选中的另外2张：翻开结算时自动作废标记
+
+  run PlayerRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId, resolvedAt])
+  @@index([runId, issuedRound, resolvedAt])
+}
+
+// 排水口操作流水：死亡回放败因饼图数据源
+model DrainAction {
+  id        String   @id @default(cuid())
+  runId     String
+  kind      String // MEME_STOCK / BLIND_BOX / SPLURGE / DECOR
+  amount    Float // 沉没/亏损金额（正数）
+  faceGain  Float    @default(0) // 产生的排面值
+  causeTag  String // MEME_STOCK / BLIND_BOX / SPLURGE / CARD / INTEREST / INFLATION
+  createdAt DateTime @default(now())
+
+  run PlayerRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+
+  @@index([runId])
+}
+
+// 死亡回放：破产瞬间由纯函数生成
+model DeathReplay {
+  id           String   @id @default(cuid())
+  runId        String   @unique
+  timelineJson String // 关键节点标注 [{t, v, label}]
+  causePieJson String // 败因饼图 [{tag, amount}]
+  epitaph      String
+  faceScore    Float    @default(0)
+  likes        Int      @default(0)
+  createdAt    DateTime @default(now())
+
+  run PlayerRun @relation(fields: [runId], references: [id], onDelete: Cascade)
+}
